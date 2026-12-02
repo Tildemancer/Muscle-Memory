@@ -2,7 +2,7 @@
   "type": "code",
   "name": "Muscle Memory",
   "modid": "musclememory",
-  "version": "0.5.3",
+  "version": "1.0.0",
   "description": "Ctrl+click knapping, smithing or clay forming you started and it finishes the piece while you hold the stone, hammer or clay in reach. Ctrl+click again to stop. Client only.",
   "authors": [ "Tildemancer" ],
   "dependencies": { "game": "1.22.0" },
