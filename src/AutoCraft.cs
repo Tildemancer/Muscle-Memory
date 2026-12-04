@@ -17,13 +17,24 @@ namespace AutoCraft
         static readonly MethodInfo AnvilUse = typeof(BlockEntityAnvil).GetMethod("OnUseOver", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(IPlayer), typeof(Vec3i), typeof(BlockSelection) }, null);
         // Tool mode packet, so the server's copy of the tool gets the mode too
         static readonly Type PacketClient = Type.GetType("Packet_Client, VintagestoryLib"), PacketToolMode = Type.GetType("Packet_ToolMode, VintagestoryLib");
-        const int KnapMs = 100, StrikeMs = 250, EchoMs = 2000, MaxPlans = 30;
+        // One hand for every job, paced no faster than a player can act
+        // ClickMs is the game's BuildRepeatDelay, one in-world click per 250 ms in survival
+        // StrikeMs is the hammer's swing with the mouse held, 724-737 ms measured at 15-500 fps
+        // Tool mode changes are free, the dialog takes no in-world click
+        const int ClickMs = 250, StrikeMs = 730, EchoMs = 2000, MaxPlans = 30;
+
+        // ModConfig/musclememory.json
+        public class Config
+        {
+            // Clay: fewest lumps first, then fewest clicks; off takes the fewest clicks, lumps being free
+            public bool ClayMinimalWaste = false;
+        }
 
         class Job
         {
-            public long Next, SentAt;
-            public bool Said, Paused, Cold, Spare;
-            public int Recipe = -1, Plans, Step, Ask, Last, Lumps;
+            public long SentAt;
+            public bool Said, Paused, Cold, Spare, Lumped;
+            public int Recipe = -1, Plans, Step, Ask, Last;
             public byte[] Expect, Before;
             public byte[,,] Sent;
             public List<int> Plan;
@@ -31,7 +42,8 @@ namespace AutoCraft
         }
 
         ICoreClientAPI capi;
-        long listener;
+        Config config;
+        long listener, next;
         bool swallow;
         string said;
         long saidAt;
@@ -44,6 +56,9 @@ namespace AutoCraft
         {
             if (KnapUse == null || AnvilUse == null || PacketClient == null || PacketToolMode == null) { Mod.Logger.Error("Knapping/anvil OnUseOver or the tool mode packet not found, auto crafting off"); return; }
             capi = api;
+            try { config = api.LoadModConfig<Config>("musclememory.json"); }
+            catch (Exception e) { Mod.Logger.Error("musclememory.json unreadable, using defaults: {0}", e.Message); config = new Config(); }
+            if (config == null) api.StoreModConfig(config = new Config(), "musclememory.json");
             listener = api.Event.RegisterGameTickListener(Tick, 50);
             api.Input.InWorldAction += OnClick;
         }
@@ -55,10 +70,11 @@ namespace AutoCraft
             try
             {
                 if (!capi.Input.InWorldMouseButton.Left && !capi.Input.InWorldMouseButton.Right) swallow = false;
-                if (jobs.Count == 0) return;
                 long now = capi.World.ElapsedMilliseconds;
+                if (jobs.Count == 0 || plr.Entity.Controls.HandUse != EnumHandInteract.None) return;
                 foreach (var kv in new List<KeyValuePair<BlockPos, Job>>(jobs))
                 {
+                    if (now < next) return;
                     Job job = kv.Value;
                     BlockEntity be = capi.World.BlockAccessor.GetBlockEntity(kv.Key);
                     bool over = be is BlockEntityKnappingSurface k ? Knap(plr, k, job, now) : be is BlockEntityAnvil a ? Smith(plr, a, job, now)
@@ -76,6 +92,8 @@ namespace AutoCraft
         void OnClick(EnumEntityAction action, bool on, ref EnumHandling handled)
         {
             if (action != EnumEntityAction.InWorldLeftMouseDown && action != EnumEntityAction.InWorldRightMouseDown) return;
+            // The player's own clicks use the same hand
+            next = Math.Max(next, capi.World.ElapsedMilliseconds + ClickMs);
             try
             {
                 IClientPlayer plr = capi.World.Player;
@@ -109,7 +127,7 @@ namespace AutoCraft
         bool Knap(IClientPlayer plr, BlockEntityKnappingSurface be, Job job, long now)
         {
             KnappingRecipe r = be.SelectedRecipe;
-            if (r == null || now < job.Next) return false;
+            if (r == null) return false;
             Start(job, "Knapping " + r.Output.ResolvedItemstack?.GetName());
             Item held = plr.InventoryManager.ActiveHotbarSlot?.Itemstack?.Item;
             if (!Ready(plr, be.Pos, held is ItemStone || held is ItemFlint, job, "a knapping stone")) return false;
@@ -121,8 +139,10 @@ namespace AutoCraft
                 int dx = (i >> 4) - (job.Last >> 4), dz = (i & 15) - (job.Last & 15), d = dx * dx + dz * dz;
                 if (d < best && be.Voxels[i >> 4, i & 15] && !r.Voxels[i >> 4, 0, i & 15] && Edge(r, i)) { best = d; pick = i; }
             }
-            if (pick >= 0) { job.Last = pick; KnapUse.Invoke(be, new object[] { plr, new Vec3i(pick >> 4, 0, pick & 15), BlockFacing.UP, true }); }
-            job.Next = now + KnapMs;
+            if (pick < 0) return false;
+            job.Last = pick;
+            next = now + ClickMs;
+            KnapUse.Invoke(be, new object[] { plr, new Vec3i(pick >> 4, 0, pick & 15), BlockFacing.UP, true });
             return false;
         }
 
@@ -140,7 +160,7 @@ namespace AutoCraft
                 return true;
             }
             SmithingRecipe r = be.SelectedRecipe;
-            if (r == null || now < job.Next) return false;
+            if (r == null) return false;
             Start(job, "Forging " + r.Output.ResolvedItemstack?.GetName());
             // One strike in flight; the server's answer replaces Voxels
             if (job.Sent != null)
@@ -192,7 +212,7 @@ namespace AutoCraft
             SetMode(slot, plr, bs, mode);
             job.Sent = be.Voxels;
             job.SentAt = now;
-            job.Next = now + StrikeMs;
+            next = now + StrikeMs;
             AnvilUse.Invoke(be, new object[] { plr, new Vec3i(i / 96, i / 16 % 6, i % 16), bs });
             Forge.Apply(job.Expect, act, i);
             return false;
@@ -212,40 +232,64 @@ namespace AutoCraft
             }
             ItemSlot slot = plr.InventoryManager.ActiveHotbarSlot;
             // Only the form's own clay type adds
-            if (!Ready(plr, be.Pos, slot?.Itemstack?.Collectible is ItemClay clay && clay.Variant["type"] == be.BaseMaterial?.Collectible.Variant["type"], job, "the form's clay")) return false;
-            // After asking for a lump, wait for clay or EchoMs before asking again
-            if (be.AvailableVoxels > 0) job.Lumps = 0;
-            else if (job.Lumps > 0 && now - job.SentAt < EchoMs) return false;
-            // Work the lowest unfinished layer; none left means the piece is done
-            int layer = -1;
-            for (int y = 0; y < 16 && layer < 0; y++)
-                for (int i = 0; i < 256; i++)
-                    if (be.Voxels[i / 16, y, i % 16] != r.Voxels[i / 16, y, i % 16]) { layer = y; break; }
-            if (layer < 0) return false;
-            int c = Clay.Next(Clay.Slice(be.Voxels, layer), Clay.Slice(r.Voxels, layer), layer > 0 ? Clay.Slice(be.Voxels, layer - 1) : null, be.AvailableVoxels > 0);
-            var bs = new BlockSelection { Position = be.Pos, Face = BlockFacing.UP, HitPosition = new Vec3d(0.5, 1, 0.5) };
-            if (c < 0)
+            // A dry form needs two: the game spends the last one on a lump with nothing left to add with
+            bool dry = be.AvailableVoxels <= 0;
+            if (!Ready(plr, be.Pos, slot?.Itemstack?.Collectible is ItemClay clay && clay.Variant["type"] == be.BaseMaterial?.Collectible.Variant["type"] && (!dry || slot.Itemstack.StackSize > 1), job, dry ? "2 or more of the form's clay" : "the form's clay")) return false;
+            if (be.AvailableVoxels > 0) job.Lumped = false;
+            // Nothing left to change means the piece is done
+            bool done = true;
+            for (int i = 0; i < 4096 && done; i++) done = be.Voxels[i / 256, i / 16 % 16, i % 16] == r.Voxels[i / 256, i / 16 % 16, i % 16];
+            if (done) return false;
+            // The piece is planned before its first click, and again only when the form leaves the plan
+            if (job.Planning != null)
             {
-                // Form out of clay, so right-click to take a lump
-                // Not during item use or with Shift held, which the server handles differently
+                if (!job.Planning.IsCompleted) return false;
+                job.Plan = job.Planning.Result.Item1;
+                job.Planning = null;
+                job.Step = 0;
+                if (job.Plan == null || job.Plan.Count == 0) return Quit(job, "No way to form this, stopped");
+            }
+            if (job.Plan == null || job.Step >= job.Plan.Count || !Same(form, job.Expect))
+            {
+                if (job.Plan != null)
+                {
+                    Mod.Logger.Notification("Form left the plan at click {0} of {1}, planning again", job.Step, job.Plan.Count);
+                    if (++job.Plans > MaxPlans) return Quit(job, "Keeps going off plan, finish it by hand");
+                }
+                // A form changed by hand while planning shows up as off plan
+                job.Expect = (byte[])form.Clone();
+                var v = (bool[,,])be.Voxels.Clone();
+                int last = job.Last, pool = be.AvailableVoxels;
+                bool least = config.ClayMinimalWaste;
+                job.Planning = Task.Run(() => (Clay.Plan(v, r.Voxels, last, pool, least), 0));
+                job.Plan = null;
+                return false;
+            }
+            int y = job.Plan[job.Step] / 2048, c = job.Plan[job.Step] % 2048;
+            var bs = new BlockSelection { Position = be.Pos, Face = BlockFacing.UP, HitPosition = new Vec3d(0.5, 1, 0.5) };
+            if (c % 512 < 256 && be.AvailableVoxels <= 0)
+            {
+                // Out of clay: this click takes a lump and adds in one go, as the game's own does
+                // Not with Shift held, which the server handles differently
                 EntityControls ctl = plr.Entity.Controls;
-                if (ctl.HandUse != EnumHandInteract.None || ctl.ShiftKey || capi.Input.InWorldMouseButton.Left || capi.Input.InWorldMouseButton.Right) return false;
-                // A second ask takes nothing if the first worked
-                if (job.Lumps == 2) return Quit(job, "The server didn't take a lump, stopped");
+                if (ctl.ShiftKey || capi.Input.InWorldMouseButton.Left || capi.Input.InWorldMouseButton.Right) return false;
+                // Still dry after a lump: the server didn't take it
+                if (job.Lumped) return Quit(job, "The server didn't take a lump, stopped");
                 capi.Network.SendHandInteraction(2, bs, null, EnumHandInteract.HeldItemInteract, (int)EnumHandInteractNw.StartHeldItemUse, true, EnumItemUseCancelReason.ReleasedMouse);
                 capi.Network.SendHandInteraction(2, bs, null, EnumHandInteract.HeldItemInteract, (int)EnumHandInteractNw.StopHeldItemUse, false, EnumItemUseCancelReason.ReleasedMouse);
-                // Taking a lump doesn't resend the form, a no-op click does
-                // That click needs clay in hand, so after the last lump it waits for the next ask
-                Use(be.Pos, 0, 16, 0, true);
-                job.Lumps++;
+                job.Lumped = true;
             }
-            else
-            {
-                SetMode(slot, plr, bs, c / 512);
-                Use(be.Pos, c % 256 / 16, layer, c % 16, c % 512 >= 256);
-                job.Before = (byte[])form.Clone();
-            }
+            SetMode(slot, plr, bs, c / 512);
+            if (c < Clay.Copy) job.Last = c % 256;
+            Use(be.Pos, c % 256 / 16, y, c % 16, c % 512 >= 256);
+            job.Before = (byte[])form.Clone();
+            // What the form should look like once the server answers
+            bool[] cur = Clay.Slice(be.Voxels, y);
+            Clay.Apply(cur, Clay.Slice(r.Voxels, y), y > 0 ? Clay.Slice(be.Voxels, y - 1) : null, c);
+            for (int i = 0; i < 256; i++) job.Expect[i / 16 * 256 + y * 16 + i % 16] = (byte)(cur[i] ? 1 : 0);
+            job.Step++;
             job.SentAt = now;
+            next = now + ClickMs;
             return false;
         }
 

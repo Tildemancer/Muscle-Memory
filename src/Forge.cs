@@ -164,7 +164,7 @@ namespace AutoCraft
         }
 
         // Hits and upsets until the next ingot fits need voxels
-        // Each step frees the most room, then empties the most footprint
+        // Each step frees the most room, then empties the most footprint, nearest the last strike
         static List<int> MakeRoom(byte[] start, int need)
         {
             var v = (byte[])start.Clone();
@@ -172,7 +172,7 @@ namespace AutoCraft
             while (Room(v, 2) < need)
             {
                 if (steps.Count >= 300) return null;
-                int best = -1, score = 0, was = Room(v, 2) * 1000 + Room(v, 6);
+                int best = -1, score = 0, was = Room(v, 2) * 1000 + Room(v, 6), last = steps.Count > 0 ? steps[steps.Count - 1] % 2048 : 0;
                 for (int c = 0; c < 1536; c++)
                 {
                     if (!Free(v, c)) continue;
@@ -181,7 +181,7 @@ namespace AutoCraft
                         var w = (byte[])v.Clone();
                         Apply(w, a, c);
                         int sc = Room(w, 2) * 1000 + Room(w, 6) - was;
-                        if (sc > score) { score = sc; best = a * 2048 + c; }
+                        if (sc > score || (sc == score && sc > 0 && Dist(c, last) < Dist(best % 2048, last))) { score = sc; best = a * 2048 + c; }
                     }
                 }
                 if (best < 0) return null;
@@ -192,28 +192,35 @@ namespace AutoCraft
         }
 
         // Walks spare voxels into missing spots one at a time, then splits the rest
-        // Null when stuck or after 5 s
+        // Each walk is the shortest from the 6 nearest spare voxels to a few top missing spots, or when that gets stuck the first that works
+        // Null when stuck or after 5 s for both
         static List<int> Plan(byte[] start, bool[] t)
+        {
+            until = DateTime.UtcNow.AddSeconds(5);
+            return Plan(start, t, 6) ?? Plan(start, t, 1);
+        }
+
+        static List<int> Plan(byte[] start, bool[] t, int tries)
         {
             var v = (byte[])start.Clone();
             var steps = new List<int>();
-            until = DateTime.UtcNow.AddSeconds(5);
             while (steps.Count < 1000 && DateTime.UtcNow < until)
             {
                 int i = Array.IndexOf(v, S);
                 if (i < 0)
                 {
-                    // Highest layer first
+                    int last = steps.Count > 0 ? steps[steps.Count - 1] % 2048 : 0;
+                    // Highest layer first, then nearest the last strike
                     var miss = new List<int>();
                     for (int c = 0; c < 1536; c++) if (t[c] && v[c] != M) miss.Add(c);
-                    miss.Sort((a, b) => Y(a) != Y(b) ? Y(b) - Y(a) : a - b);
+                    miss.Sort((a, b) => Y(a) != Y(b) ? Y(b) - Y(a) : Dist(a, last) != Dist(b, last) ? Dist(a, last) - Dist(b, last) : a - b);
                     if (miss.Count > 0)
                     {
-                        if (!Fill(v, t, miss, steps) && !Helped(v, t, miss, steps) && !Shift(v, t, miss, steps)) return null;
+                        if (!Fill(v, t, miss, steps, tries) && !Helped(v, t, miss, steps) && !Shift(v, t, miss, steps)) return null;
                         continue;
                     }
-                    // First excess voxel in the highest layer
-                    for (int c = 0; c < 1536; c++) if (v[c] == M && !t[c] && (i < 0 || Y(c) > Y(i))) i = c;
+                    // Excess voxel in the highest layer, nearest the last strike
+                    for (int c = 0; c < 1536; c++) if (v[c] == M && !t[c] && (i < 0 || Y(c) > Y(i) || (Y(c) == Y(i) && Dist(c, last) < Dist(i, last)))) i = c;
                     if (i < 0) return steps;
                 }
                 Apply(v, 5, i);
@@ -234,15 +241,27 @@ namespace AutoCraft
             return l;
         }
 
-        static bool Fill(byte[] v, bool[] t, List<int> miss, List<int> steps)
+        static bool Fill(byte[] v, bool[] t, List<int> miss, List<int> steps, int tries)
         {
+            List<int> best = null;
+            byte[] after = null;
+            int spots = 0;
             foreach (int m in miss)
             {
+                if (best != null && (tries == 1 || Y(m) != Y(miss[0]) || ++spots > 2)) break;
                 // A floating spot needs support under it first, split off later
                 int g = Y(m) == 0 || v[m - 16] != E ? m : m - 16;
+                int tried = 0;
                 foreach (int e in Movers(v, t, g))
-                    if (Track(v, e, g, t, g != m ? g : -1, steps)) return true;
+                {
+                    var w = (byte[])v.Clone();
+                    var path = new List<int>();
+                    if (!Track(w, e, g, t, g != m ? g : -1, path)) continue;
+                    if (best == null || path.Count < best.Count) { best = path; after = w; }
+                    if (++tried >= tries) break;
+                }
             }
+            if (best != null) { Array.Copy(after, v, v.Length); steps.AddRange(best); return true; }
             return false;
         }
 
